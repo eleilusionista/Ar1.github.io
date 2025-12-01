@@ -1,0 +1,428 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <title>Magic Mentalist Precision</title>
+    
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh@0.4.1633559619/face_mesh.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils@0.3.1620248257/drawing_utils.js" crossorigin="anonymous"></script>
+    
+    <style>
+        body { margin: 0; padding: 0; background-color: #000; overflow: hidden; touch-action: none; font-family: sans-serif; }
+        
+        /* El canvas ocupa toda la pantalla real */
+        canvas { 
+            position: absolute; width: 100vw; height: 100vh; 
+            transform: scaleX(-1); /* Efecto espejo global */
+        }
+        
+        #input_video { display: none; }
+        
+        /* UI Elementos (No espejados, por eso el flip) */
+        #ui-layer {
+            position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+            pointer-events: none; z-index: 10;
+        }
+
+        /* Panel de Práctica */
+        #practice-ui { display: none; pointer-events: auto; }
+        .debug-panel {
+            position: absolute; top: 20px; right: 20px; /* Derecha porque el body no está espejado */
+            background: rgba(0,0,0,0.7); padding: 15px; border-radius: 12px;
+            border: 1px solid #00FFFF; display: flex; gap: 15px; align-items: flex-end;
+        }
+        #eye-bar-container {
+            width: 30px; height: 150px; border: 2px solid white; position: relative;
+        }
+        #eye-fill { background: lime; width: 100%; position: absolute; bottom: 0; height: 0%; transition: height 0.05s; }
+        #eye-line { width: 100%; height: 4px; background: red; position: absolute; bottom: 30%; z-index: 5; }
+        input[type=range] { writing-mode: bt-lr; -webkit-appearance: slider-vertical; width: 30px; height: 150px; }
+
+        .status-msg {
+            position: absolute; bottom: 80px; width: 100%; text-align: center;
+            color: cyan; font-size: 20px; font-weight: bold; text-shadow: 0 2px 4px black;
+        }
+
+        #loader {
+            position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+            color: cyan; background: rgba(0,0,0,0.8); padding: 20px; border-radius: 10px; text-align: center;
+        }
+
+        #reset-btn {
+            position: absolute; bottom: 20px; left: 20px; pointer-events: auto;
+            width: 50px; height: 50px; background: rgba(0,0,0,0.5);
+            color: white; border: 2px solid cyan; border-radius: 50%;
+            font-size: 24px; display: flex; justify-content: center; align-items: center;
+        }
+    </style>
+</head>
+<body>
+
+    <video id="input_video" playsinline muted autoplay></video>
+    <canvas id="output_canvas"></canvas>
+
+    <div id="loader">Cargando IA...<br><small>Por favor espera</small></div>
+
+    <div id="ui-layer">
+        <!-- Modo Práctica -->
+        <div id="practice-ui">
+            <div class="debug-panel">
+                <div id="eye-bar-container">
+                    <div id="eye-fill"></div>
+                    <div id="eye-line"></div>
+                </div>
+                <input type="range" min="5" max="50" value="25" id="threshold-slider">
+            </div>
+            <div class="status-msg" id="msg-practice">MODO PRÁCTICA: Calibrando</div>
+        </div>
+        
+        <!-- Mensajes Generales -->
+        <div class="status-msg" id="msg-main"></div>
+        
+        <div id="reset-btn">↻</div>
+    </div>
+
+    <script>
+        const video = document.getElementById('input_video');
+        const canvas = document.getElementById('output_canvas');
+        const ctx = canvas.getContext('2d');
+        
+        // Elementos UI
+        const practiceUI = document.getElementById('practice-ui');
+        const eyeFill = document.getElementById('eye-fill');
+        const eyeLine = document.getElementById('eye-line');
+        const slider = document.getElementById('threshold-slider');
+        const msgMain = document.getElementById('msg-main');
+        const msgPractice = document.getElementById('msg-practice');
+        const loader = document.getElementById('loader');
+
+        // Estado
+        let faceMesh;
+        let cameraReady = false;
+        let isPractice = false;
+        let hasCalibrated = false;
+
+        // Variables de Juego
+        const STATE = { IDLE: 0, SUIT: 1, RANGE: 2, VALUE: 3, WAIT_REVEAL: 4, REVEAL: 5 };
+        let currentState = STATE.IDLE;
+        let startTime = 0;
+        let lastCycle = -1;
+        
+        // Selección
+        let suit = null, range = null, value = null;
+        
+        // Configuración
+        let blinkThreshold = 0.25;
+        const OPEN_MOUTH_THRESH = 0.05;
+        const SUITS = [
+            {t:"♠", c:"#000"}, {t:"♥", c:"#F00"}, {t:"♦", c:"#F00"}, {t:"♣", c:"#000"}
+        ];
+        const V_LOW = ["A","2","3","4","5","6"];
+        const V_HIGH = ["8","9","10","J","Q","K"];
+
+        // Variables Animación
+        let revealAlpha = 0;
+        let isBlinking = false;
+        let blinkDebounce = 0;
+
+        // --- MANEJO DE PANTALLA Y COORDENADAS (EL SECRETO) ---
+        // Estas variables almacenan cómo encaja el video en la pantalla
+        let vScale = 1, vOffsetX = 0, vOffsetY = 0;
+
+        function updateLayout() {
+            // Hacemos que el canvas tenga la resolución EXACTA de la ventana
+            canvas.width = window.innerWidth;
+            canvas.height = window.innerHeight;
+
+            // Calculamos 'object-fit: cover' manualmente
+            const screenRatio = canvas.width / canvas.height;
+            const videoRatio = video.videoWidth / video.videoHeight || 1.33;
+
+            if (screenRatio > videoRatio) {
+                // La pantalla es más ancha que el video (Laptop)
+                vScale = canvas.width / video.videoWidth;
+                vOffsetX = 0;
+                vOffsetY = (canvas.height - (video.videoHeight * vScale)) / 2;
+            } else {
+                // La pantalla es más alta que el video (Móvil)
+                vScale = canvas.height / video.videoHeight;
+                vOffsetX = (canvas.width - (video.videoWidth * vScale)) / 2;
+                vOffsetY = 0;
+            }
+        }
+
+        // Proyecta una coordenada de MediaPipe (0..1) a Píxeles en Pantalla
+        function project(point) {
+            return {
+                x: (point.x * video.videoWidth * vScale) + vOffsetX,
+                y: (point.y * video.videoHeight * vScale) + vOffsetY
+            };
+        }
+
+        // --- BUCLE PRINCIPAL ---
+        async function render() {
+            if (!cameraReady) return requestAnimationFrame(render);
+            
+            // 1. Procesar IA
+            await faceMesh.send({image: video});
+            requestAnimationFrame(render);
+        }
+
+        function onResults(results) {
+            // Limpiar
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            
+            // Dibujar Video (Manual 'cover')
+            ctx.drawImage(results.image, 
+                0, 0, video.videoWidth, video.videoHeight, // Fuente
+                vOffsetX, vOffsetY, video.videoWidth * vScale, video.videoHeight * vScale // Destino
+            );
+
+            if (results.multiFaceLandmarks && results.multiFaceLandmarks.length > 0) {
+                const lm = results.multiFaceLandmarks[0];
+
+                // 1. Calcular Geometría de la Cabeza
+                const topHead = project(lm[10]); // Frente
+                const chin = project(lm[152]);   // Mentón
+                const leftEye = project(lm[33]);
+                const rightEye = project(lm[263]);
+
+                // Tamaño de la cara (Referencia para escalar todo)
+                const faceSize = Math.hypot(topHead.x - chin.x, topHead.y - chin.y);
+                
+                // Ángulo de inclinación (Roll) usando los ojos
+                const angle = Math.atan2(rightEye.y - leftEye.y, rightEye.x - leftEye.x);
+
+                // 2. Detección de Gestos
+                const mouthDist = Math.hypot(lm[13].x - lm[14].x, lm[13].y - lm[14].y);
+                const faceVert = Math.hypot(lm[10].x - lm[152].x, lm[10].y - lm[152].y);
+                const isMouthOpen = (mouthDist / faceVert) > OPEN_MOUTH_THRESH;
+
+                const leftE = getEyeOpen(lm, 33, 133, 159, 145);
+                const rightE = getEyeOpen(lm, 362, 263, 386, 374);
+                const avgEye = (leftE + rightE) / 2;
+                
+                // Feedback Barra Debug
+                if(isPractice) {
+                    eyeFill.style.height = Math.min(avgEye * 250, 100) + "%";
+                    eyeFill.style.background = avgEye < blinkThreshold ? "red" : "lime";
+                    // Malla sutil
+                    drawConnectors(ctx, lm, FACEMESH_TESSELATION, {color:'#FFFFFF10', lineWidth:1});
+                }
+
+                // Lógica Blink
+                let blinked = false;
+                const now = performance.now();
+                if (avgEye < blinkThreshold) {
+                    if (!isBlinking && (now - blinkDebounce > 400)) {
+                        blinked = true; isBlinking = true; blinkDebounce = now;
+                    }
+                } else {
+                    if (isBlinking && (now - blinkDebounce > 100)) isBlinking = false;
+                }
+
+                // 3. MAQUINA DE ESTADOS
+                switch(currentState) {
+                    case STATE.IDLE:
+                        if(isPractice) drawFloating(ctx, "ABRE LA BOCA", topHead, angle, faceSize);
+                        if(isMouthOpen) {
+                            if(!hasCalibrated) {
+                                // Modo Rápido
+                                randomCard();
+                                currentState = STATE.REVEAL;
+                                revealAlpha = 0;
+                            } else {
+                                // Modo Pro
+                                currentState = STATE.SUIT;
+                                startTime = now;
+                                lastCycle = -1;
+                            }
+                            vibrate(100);
+                        }
+                        break;
+
+                    case STATE.SUIT:
+                        const tSuit = now - startTime;
+                        const idxS = Math.floor(tSuit/1000) % 4;
+                        if(idxS !== lastCycle) { vibrate(50); lastCycle = idxS; }
+                        
+                        if(isPractice) drawFloating(ctx, `PINTA: ${SUITS[idxS].t}`, topHead, angle, faceSize, SUITS[idxS].c);
+                        
+                        if(blinked) {
+                            suit = SUITS[idxS];
+                            vibrate(300); currentState = STATE.RANGE; startTime = now + 1000; lastCycle = -1;
+                        }
+                        break;
+
+                    case STATE.RANGE:
+                        const tRange = now - startTime;
+                        let txtR = "";
+                        if(tRange < 2000) {
+                            txtR = "< 7";
+                            if(lastCycle!==0){ vibrate(50); lastCycle=0; }
+                            if(blinked) { range="LOW"; vibrate(200); currentState=STATE.VALUE; startTime=now+1000; }
+                        } else if (tRange < 4000) {
+                            txtR = "> 7";
+                            if(lastCycle!==1){ vibrate(50); lastCycle=1; }
+                            if(blinked) { range="HIGH"; vibrate(200); currentState=STATE.VALUE; startTime=now+1000; }
+                        } else {
+                            range="7"; value="7"; vibrate(500); currentState=STATE.WAIT_REVEAL;
+                        }
+                        if(isPractice && txtR) drawFloating(ctx, txtR, topHead, angle, faceSize, "#0F0");
+                        break;
+                        
+                    case STATE.VALUE:
+                        const tVal = now - startTime;
+                        const arr = range === "LOW" ? V_LOW : V_HIGH;
+                        const idxV = Math.floor(tVal/1000) % arr.length;
+                        if(idxV !== lastCycle) { vibrate(30); lastCycle = idxV; }
+                        
+                        if(isPractice) drawFloating(ctx, arr[idxV], topHead, angle, faceSize);
+                        if(blinked) {
+                            value = arr[idxV];
+                            vibrate(200); currentState=STATE.WAIT_REVEAL;
+                        }
+                        break;
+
+                    case STATE.WAIT_REVEAL:
+                        if(isPractice) drawFloating(ctx, "?", topHead, angle, faceSize);
+                        if(isMouthOpen) { currentState = STATE.REVEAL; revealAlpha = 0; }
+                        break;
+
+                    case STATE.REVEAL:
+                        if(revealAlpha < 1) revealAlpha += 0.02;
+                        ctx.globalAlpha = revealAlpha;
+                        drawCard(ctx, topHead, angle, faceSize);
+                        ctx.globalAlpha = 1;
+                        break;
+                }
+            }
+        }
+
+        // --- FUNCIONES DE DIBUJO ANCLADO ---
+        function drawFloating(ctx, text, pos, angle, size, color="#FFF") {
+            ctx.save();
+            ctx.translate(pos.x, pos.y);
+            ctx.rotate(angle);
+            // Invertimos texto para que se lea bien en el espejo
+            ctx.scale(-1, 1);
+            
+            const fontSize = size * 0.25; // Tamaño relativo a la cara
+            const offset = size * 0.4;    // Distancia sobre la frente
+
+            ctx.font = `bold ${fontSize}px Arial`;
+            ctx.fillStyle = color;
+            ctx.textAlign = "center";
+            ctx.shadowColor = "black"; ctx.shadowBlur = 5;
+            ctx.fillText(text, 0, -offset);
+            
+            ctx.restore();
+        }
+
+        function drawCard(ctx, pos, angle, size) {
+            ctx.save();
+            ctx.translate(pos.x, pos.y);
+            ctx.rotate(angle);
+            
+            // Calcular posición carta sobre la frente
+            const cardH = size * 0.8;
+            const cardW = cardH * 0.7;
+            const distUp = size * 0.8; // Distancia hacia arriba
+
+            ctx.translate(0, -distUp); // Subir
+            
+            // Invertir para el espejo, pero mantenemos el centro
+            ctx.scale(-1, 1);
+
+            // Dibujar carta centrada en 0,0 local
+            const r = 10;
+            const x = -cardW/2, y = -cardH/2;
+
+            // Fondo
+            ctx.fillStyle = "white";
+            ctx.beginPath(); ctx.roundRect(x, y, cardW, cardH, r); ctx.fill();
+            
+            // Contenido
+            ctx.fillStyle = suit.c;
+            ctx.font = `bold ${cardW*0.3}px Arial`;
+            ctx.textAlign = "center"; ctx.textBaseline = "middle";
+            
+            // Esquinas
+            const p = cardW * 0.2;
+            ctx.fillText(value, x+p, y+p);
+            ctx.fillText(suit.t, x+p, y+p*2);
+            
+            ctx.save();
+            ctx.translate(x+cardW-p, y+cardH-p);
+            ctx.rotate(Math.PI);
+            ctx.fillText(value, 0, 0);
+            ctx.fillText(suit.t, 0, -p);
+            ctx.restore();
+
+            // Centro
+            ctx.font = `${cardW*0.7}px Arial`;
+            ctx.fillText(suit.t, 0, 0);
+
+            ctx.restore();
+        }
+
+        // --- UTILS ---
+        function getEyeOpen(lm, a, b, c, d) {
+            const w = Math.hypot(lm[a].x - lm[b].x, lm[a].y - lm[b].y);
+            const h = Math.hypot(lm[c].x - lm[d].x, lm[c].y - lm[d].y);
+            return h/w;
+        }
+        function randomCard() {
+            suit = SUITS[Math.floor(Math.random()*4)];
+            const list = [...V_LOW, "7", ...V_HIGH];
+            value = list[Math.floor(Math.random()*list.length)];
+        }
+        function vibrate(ms) { if(navigator.vibrate) navigator.vibrate(ms); }
+
+        // --- GESTOS ---
+        let tTimer;
+        document.body.addEventListener('touchstart', e => {
+            if(e.touches.length >= 2) {
+                vibrate(50); clearTimeout(tTimer);
+                tTimer = setTimeout(() => {
+                    isPractice = !isPractice;
+                    hasCalibrated = true;
+                    practiceUI.style.display = isPractice ? 'block' : 'none';
+                    vibrate([50,50,200]);
+                }, 2000);
+            }
+        });
+        document.body.addEventListener('touchend', () => clearTimeout(tTimer));
+        
+        // Slider
+        slider.addEventListener('input', e => {
+            blinkThreshold = e.target.value / 100;
+            eyeLine.style.bottom = (blinkThreshold * 250) + "%";
+        });
+        document.getElementById('reset-btn').addEventListener('click', () => {
+             currentState = STATE.IDLE; revealAlpha = 0; vibrate(50); 
+        });
+
+        // --- INIT ---
+        async function init() {
+            try {
+                faceMesh = new FaceMesh({locateFile: f => `https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh@0.4.1633559619/${f}`});
+                faceMesh.setOptions({maxNumFaces: 1, refineLandmarks: true, minDetectionConfidence:0.5, minTrackingConfidence:0.5});
+                faceMesh.onResults(onResults);
+                
+                const stream = await navigator.mediaDevices.getUserMedia({video:{facingMode:'user', width:{ideal:1280}, height:{ideal:720}}});
+                video.srcObject = stream;
+                await new Promise(r => video.onloadedmetadata = () => { video.play(); r(); });
+                
+                updateLayout();
+                window.addEventListener('resize', updateLayout);
+                loader.style.display = 'none';
+                cameraReady = true;
+                render();
+            } catch(e) { loader.innerText = "Error Camara: " + e; }
+        }
+        init();
+    </script>
+</body>
+</html>
